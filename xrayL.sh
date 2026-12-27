@@ -7,9 +7,18 @@ DEFAULT_UUID=$(cat /proc/sys/kernel/random/uuid) #默认随机UUID
 
 IP_ADDRESSES=($(hostname -I))
 
+# 批量缓冲随机字符，避免大批量端口时频繁创建子进程
+RANDOM_BUF=""
+RANDOM_POS=0
 generate_random_str() {
 	local length="${1:-10}"
-	LC_ALL=C tr -dc 'a-zA-Z0-9' </dev/urandom | head -c "$length"
+	local remaining=$((${#RANDOM_BUF} - RANDOM_POS))
+	if [ "$remaining" -lt "$length" ]; then
+		RANDOM_BUF=$(LC_ALL=C tr -dc 'a-zA-Z0-9' </dev/urandom | head -c 4096)
+		RANDOM_POS=0
+	fi
+	RAND_RESULT="${RANDOM_BUF:RANDOM_POS:length}"
+	RANDOM_POS=$((RANDOM_POS + length))
 }
 
 install_xray() {
@@ -52,7 +61,7 @@ config_xray() {
 	if [ "$config_type" == "socks" ]; then
 		echo "请选择 SOCKS 账号密码模式:"
 		echo "1) 统一填写账号密码 (所有端口共用同一组)"
-		echo "2) 每个端口随机生成不同的账密"
+		echo "2) 每个端口随机生成不同的账密 (仅写入文件，不在终端打印)"
 		read -p "请输入选项 (1/2, 默认 1): " SOCKS_AUTH_MODE
 		SOCKS_AUTH_MODE=${SOCKS_AUTH_MODE:-1}
 
@@ -73,66 +82,68 @@ config_xray() {
 		WS_PATH=${WS_PATH:-$DEFAULT_WS_PATH}
 	fi
 
-	config_content=""
-	SOCKS_ACCOUNTS_SUMMARY=()
+	local total_ports=${#IP_ADDRESSES[@]}
+	if [ "$total_ports" -eq 0 ]; then
+		echo "未检测到可用 IP 地址，退出配置。"
+		exit 1
+	fi
 
-	for ((i = 0; i < ${#IP_ADDRESSES[@]}; i++)); do
+	# 使用文件描述符直接流式写入，避免大规模端口时内存拼接和重复打开文件
+	: >/etc/xrayL/config.toml
+	exec 3>/etc/xrayL/config.toml
+	if [ "$config_type" == "socks" ] && [ "$SOCKS_AUTH_MODE" == "2" ]; then
+		: >/etc/xrayL/accounts.txt
+		exec 4>/etc/xrayL/accounts.txt
+	fi
+
+	for ((i = 0; i < total_ports; i++)); do
 		current_port=$((START_PORT + i))
 		current_ip="${IP_ADDRESSES[i]}"
-		config_content+="[[inbounds]]\n"
-		config_content+="port = $current_port\n"
-		config_content+="protocol = \"$config_type\"\n"
-		config_content+="tag = \"tag_$((i + 1))\"\n"
-		config_content+="[inbounds.settings]\n"
+		tag="tag_$((i + 1))"
+
+		printf '[[inbounds]]\nport = %s\nprotocol = "%s"\ntag = "%s"\n[inbounds.settings]\n' \
+			"$current_port" "$config_type" "$tag" >&3
+
 		if [ "$config_type" == "socks" ]; then
 			if [ "$SOCKS_AUTH_MODE" == "2" ]; then
-				port_user=$(generate_random_str 10)
-				port_pass=$(generate_random_str 12)
+				generate_random_str 10
+				CURRENT_USER="$RAND_RESULT"
+				generate_random_str 12
+				CURRENT_PASS="$RAND_RESULT"
+				printf '%s:%s:%s:%s\n' "$current_ip" "$current_port" "$CURRENT_USER" "$CURRENT_PASS" >&4
 			else
-				port_user="$SOCKS_USERNAME"
-				port_pass="$SOCKS_PASSWORD"
+				CURRENT_USER="$SOCKS_USERNAME"
+				CURRENT_PASS="$SOCKS_PASSWORD"
 			fi
-			SOCKS_ACCOUNTS_SUMMARY+=("${current_ip}:${current_port} | ${port_user} | ${port_pass}")
-			config_content+="auth = \"password\"\n"
-			config_content+="udp = true\n"
-			config_content+="ip = \"$current_ip\"\n"
-			config_content+="[[inbounds.settings.accounts]]\n"
-			config_content+="user = \"$port_user\"\n"
-			config_content+="pass = \"$port_pass\"\n"
+			printf 'auth = "password"\nudp = true\nip = "%s"\n[[inbounds.settings.accounts]]\nuser = "%s"\npass = "%s"\n' \
+				"$current_ip" "$CURRENT_USER" "$CURRENT_PASS" >&3
 		elif [ "$config_type" == "vmess" ]; then
-			config_content+="[[inbounds.settings.clients]]\n"
-			config_content+="id = \"$UUID\"\n"
-			config_content+="[inbounds.streamSettings]\n"
-			config_content+="network = \"ws\"\n"
-			config_content+="[inbounds.streamSettings.wsSettings]\n"
-			config_content+="path = \"$WS_PATH\"\n\n"
+			printf '[[inbounds.settings.clients]]\nid = "%s"\n[inbounds.streamSettings]\nnetwork = "ws"\n[inbounds.streamSettings.wsSettings]\npath = "%s"\n\n' \
+				"$UUID" "$WS_PATH" >&3
 		fi
-		config_content+="[[outbounds]]\n"
-		config_content+="sendThrough = \"$current_ip\"\n"
-		config_content+="protocol = \"freedom\"\n"
-		config_content+="tag = \"tag_$((i + 1))\"\n\n"
-		config_content+="[[routing.rules]]\n"
-		config_content+="type = \"field\"\n"
-		config_content+="inboundTag = \"tag_$((i + 1))\"\n"
-		config_content+="outboundTag = \"tag_$((i + 1))\"\n\n\n"
+
+		printf '[[outbounds]]\nsendThrough = "%s"\nprotocol = "freedom"\ntag = "%s"\n\n[[routing.rules]]\ntype = "field"\ninboundTag = "%s"\noutboundTag = "%s"\n\n\n' \
+			"$current_ip" "$tag" "$tag" "$tag" >&3
 	done
-	echo -e "$config_content" >/etc/xrayL/config.toml
+
+	exec 3>&-
+	if [ "$config_type" == "socks" ] && [ "$SOCKS_AUTH_MODE" == "2" ]; then
+		exec 4>&-
+	fi
+
 	systemctl restart xrayL.service
 	systemctl --no-pager status xrayL.service
 	echo ""
 	echo "生成 $config_type 配置完成"
 	echo "起始端口:$START_PORT"
-	echo "结束端口:$(($START_PORT + $i - 1))"
+	echo "结束端口:$((START_PORT + total_ports - 1))"
+	echo "生成端口总数:$total_ports"
 	if [ "$config_type" == "socks" ]; then
 		if [ "$SOCKS_AUTH_MODE" == "2" ]; then
 			echo "账号密码模式: 每个端口随机生成"
-			echo "IP:端口 | 账号 | 密码"
-			: >/etc/xrayL/accounts.txt
-			for entry in "${SOCKS_ACCOUNTS_SUMMARY[@]}"; do
-				echo "$entry"
-				echo "$entry" >>/etc/xrayL/accounts.txt
-			done
-			echo "账号列表已保存至: /etc/xrayL/accounts.txt"
+			echo "保存目录: /etc/xrayL/"
+			echo "账密文件: /etc/xrayL/accounts.txt"
+			echo "文件格式: IP:端口:用户名:密码"
 		else
 			echo "账号密码模式: 统一填写"
 			echo "socks账号:$SOCKS_USERNAME"
